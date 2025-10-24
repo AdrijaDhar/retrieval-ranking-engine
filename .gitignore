@@ -1,0 +1,100 @@
+# ------------------------
+# Python Virtual Environments
+# ------------------------
+.venv/
+venv/
+env/
+ENV/
+
+# ------------------------
+# Python Cache & Build Artifacts
+# ------------------------
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.dll
+*.egg-info/
+*.egg
+*.manifest
+*.spec
+build/
+dist/
+.eggs/
+*.log
+
+# ------------------------
+# Environment / Secrets
+# ------------------------
+.env
+*.env
+.env.*
+
+# ------------------------
+# IDE / Editor
+# ------------------------
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ------------------------
+# OS-Specific Files
+# ------------------------
+.DS_Store
+Thumbs.db
+
+# ------------------------
+# Data, Logs, & Outputs
+# ------------------------
+data/logs/
+*.jsonl
+*.csv
+*.npy
+*.npz
+*.pkl
+*.cache
+*.db
+*.sqlite
+*.sqlite3
+*.gz
+*.zip
+*.tar
+*.tar.gz
+
+# ------------------------
+# Model Weights & Checkpoints
+# ------------------------
+*.bin
+*.pt
+*.ckpt
+*.h5
+*.onnx
+*.model
+models/
+checkpoints/
+
+# ------------------------
+# Notebooks & Temp Files
+# ------------------------
+.ipynb_checkpoints/
+*.ipynb_tmp
+*.bak
+*.tmp
+*.old
+
+# ------------------------
+# Frontend / WebUI Artifacts
+# ------------------------
+node_modules/
+webui/.cache/
+webui/build/
+webui/dist/
+
+# ------------------------
+# Miscellaneous
+# ------------------------
+logs/
+__MACOSX/
+*.orig
