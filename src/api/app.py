@@ -13,16 +13,33 @@ from fastapi.responses import Response
 from fastapi import Body
 from ..online.bandit import AlphaBandit
 from fastapi import APIRouter
+from pathlib import Path
+from fastapi import FastAPI, Query, Body
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response, FileResponse, PlainTextResponse
+from datetime import datetime
+import json
+import os
+# existing
+DATA_PATH = ensure_beir(DATASET)
+corpus, queries, qrels = GenericDataLoader(DATA_PATH).load(split="test")
+
+
+
+
+
+
 router = APIRouter()
 
 app = FastAPI(title="Neural Retrieval & Ranking API")
 LOG_DIR = ensure_dir("data/logs")
+LOG_DIR.mkdir(parents=True, exist_ok=True)
 BANDIT_PATH = LOG_DIR / f"bandit_{DATASET}.json"
 bandit = AlphaBandit.load(str(BANDIT_PATH))
+from ..online.bandit import AlphaBandit
 
-class SearchResponse(BaseModel):
-    query: str
-    results: list
+bandit = AlphaBandit.load(str(BANDIT_PATH))
+
 
 DATA_PATH = ensure_beir(DATASET)
 
@@ -46,17 +63,28 @@ _dense = DenseIndex(DENSE_MODEL, ids, emb)
 hybrid = HybridRetriever(bm25, _dense, alpha=0.5)
 ce = CrossEncoder(CROSS_ENCODER)
 
+class SearchResponse(BaseModel):
+    query: str
+    shown_alpha: float
+    results: list
+
 @app.get("/search", response_model=SearchResponse)
 def search(
     q: str = Query(..., description="user query"),
     top_k: int = TOP_K,
     rerank_k: int = RERANK_K,
-    alpha: float = Query(0.5, ge=0.0, le=1.0, description="weight for dense in hybrid"),
+    alpha: float | None = Query(None, ge=0.0, le=1.0, description="weight for dense in hybrid; if omitted, bandit selects"),
     mode: str = Query("weighted", description="fusion mode: weighted or rrf")
 ):
-    hybrid.alpha = alpha
+    # choose alpha
+    shown_alpha = float(alpha) if alpha is not None else float(bandit.select())
+    hybrid.alpha = shown_alpha
+
+    # retrieve + rerank
     candidates = hybrid.search(q, top_k=top_k, mode=mode)
     reranked = ce.rerank(q, candidates, corpus, top_k=rerank_k)
+
+    # shape results
     out = []
     for doc_id, score in reranked:
         item = corpus[doc_id]
@@ -66,28 +94,34 @@ def search(
             "text": (item.get("text") or "")[:300],
             "score": score
         })
-    # log to JSONL
+
+    # log
+    from ..utils.storage import append_jsonl, now_ts, ensure_dir
+    ensure_dir(LOG_DIR)
     append_jsonl(LOG_DIR / f"search_{DATASET}.jsonl", {
         "ts": now_ts(),
         "dataset": DATASET,
         "query": q,
-        "params": {"top_k": top_k, "rerank_k": rerank_k, "alpha": alpha, "mode": mode},
+        "params": {"top_k": top_k, "rerank_k": rerank_k, "alpha": shown_alpha, "mode": mode},
         "results": out
     })
-    return {"query": q, "results": out}
 
-@router.post("/feedback")
+    return {"query": q, "shown_alpha": shown_alpha, "results": out}
+
+
+@app.post("/feedback")
 def feedback(
     q: str = Body(...),
     clicked_doc_id: str = Body(...),
     shown_alpha: float = Body(..., ge=0.0, le=1.0),
-    reward: float = Body(1.0, description="1.0 for click, could be dwell-time based")
+    reward: float = Body(1.0, description="1.0 for click; you can pass dwell time or graded reward too")
 ):
+    from ..utils.storage import append_jsonl, now_ts
     # update bandit
     bandit.update(shown_alpha, reward)
     bandit.save(str(BANDIT_PATH))
 
-    # also log the feedback
+    # log interaction
     append_jsonl(LOG_DIR / f"feedback_{DATASET}.jsonl", {
         "ts": now_ts(),
         "dataset": DATASET,
@@ -97,6 +131,7 @@ def feedback(
         "reward": reward
     })
     return {"ok": True, "alpha_stats": bandit.to_dict()}
+
 
 from fastapi.responses import Response
 
@@ -125,34 +160,77 @@ from pathlib import Path
 FEEDBACK_LOG = Path("data/logs/feedback_scifact.jsonl")
 BANDIT_STATE = Path("data/logs/bandit_scifact.json")
 
+# at the top of app.py (make sure these are present)
+from fastapi import FastAPI, Query, Body
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response, FileResponse, PlainTextResponse
+from pydantic import BaseModel
+from pathlib import Path
+from datetime import datetime
+import json, os, traceback
+
+# ... keep your existing objects like: LOG_DIR, BANDIT_PATH, bandit, etc.
+
+class FeedbackIn(BaseModel):
+    q: str
+    clicked_doc_id: str
+    shown_alpha: float
+    reward: float = 1.0
+
 @app.post("/feedback")
-
-async def feedback(request: Request):
-    data = await request.json()
-    data["timestamp"] = datetime.utcnow().isoformat()
-
-    # Append to JSONL log
-    FEEDBACK_LOG.parent.mkdir(parents=True, exist_ok=True)
-    with open(FEEDBACK_LOG, "a") as f:
-        f.write(json.dumps(data) + "\n")
-
-    # Optional: basic alpha bandit tracking
-    alpha = data.get("shown_alpha")
-    reward = data.get("reward", 1.0)
+def feedback(payload: FeedbackIn):
+    """
+    Accepts: {"q": "...", "clicked_doc_id": "...", "shown_alpha": 0.6, "reward": 1.0}
+    Logs JSONL to data/logs/feedback_<dataset>.jsonl and updates bandit state.
+    """
     try:
-        if BANDIT_STATE.exists():
-            bandit = json.loads(BANDIT_STATE.read_text())
-        else:
-            bandit = {"alpha_stats": {}}
+        # 1) Ensure logs dir exists
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        fb_log_path = LOG_DIR / f"feedback_{DATASET}.jsonl"
 
-        if alpha not in bandit["alpha_stats"]:
-            bandit["alpha_stats"][alpha] = {"count": 0, "sum_reward": 0.0}
+        # 2) Append JSONL line
+        record = {
+            "ts": datetime.utcnow().isoformat(),
+            "dataset": DATASET,
+            "query": payload.q,
+            "clicked_doc_id": payload.clicked_doc_id,
+            "alpha": float(payload.shown_alpha),
+            "reward": float(payload.reward),
+        }
+        with fb_log_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\n")
 
-        bandit["alpha_stats"][alpha]["count"] += 1
-        bandit["alpha_stats"][alpha]["sum_reward"] += reward
-        BANDIT_STATE.write_text(json.dumps(bandit, indent=2))
+        # 3) Update bandit (make sure `bandit` and `BANDIT_PATH` exist above)
+        bandit.update(float(payload.shown_alpha), float(payload.reward))
+        bandit.save(str(BANDIT_PATH))
+
+        return {"ok": True, "saved_to": str(fb_log_path), "alpha_stats": bandit.to_dict()}
+
     except Exception as e:
-        print(f"[WARN] Failed to update bandit: {e}")
+        # Print full traceback to server logs and return a readable message
+        traceback.print_exc()
+        return PlainTextResponse(f"feedback error: {e}", status_code=500)
 
-    return {"status": "ok", "received": data}
 app.include_router(router)
+@app.get("/logs/list")
+def list_logs():
+    files = []
+    for f in sorted(LOG_DIR.glob("*.jsonl")) + sorted(LOG_DIR.glob("*.json")):
+        files.append({"name": f.name, "size": f.stat().st_size})
+    return {"dir": str(LOG_DIR), "files": files}
+
+@app.get("/logs/tail")
+def tail_log(name: str, n: int = 50):
+    path = LOG_DIR / name
+    if not path.exists():
+        return PlainTextResponse("Not found", status_code=404)
+    # naive tail
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return PlainTextResponse("\n".join(lines[-n:]))
+
+@app.get("/logs/download")
+def download_log(name: str):
+    path = LOG_DIR / name
+    if not path.exists():
+        return PlainTextResponse("Not found", status_code=404)
+    return FileResponse(path, filename=name, media_type="text/plain")
